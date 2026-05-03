@@ -57,7 +57,7 @@ Comando:
     }
 
     body = {
-        "model": "llama3-70b-8192",
+        "model": "llama-3.3-70b-versatile",
         "messages": [{"role": "user", "content": prompt}]
     }
 
@@ -99,7 +99,6 @@ async def jarvis(data: dict):
         resposta_json = {"acao": "responder", "alvo": resposta}
 
     if resposta_json.get("acao") == "salvar":
-        # Verificação simples para evitar erro caso não venha o caractere ':'
         if ":" in resposta_json.get("alvo", ""):
             chave, valor = resposta_json["alvo"].split(":", 1)
             salvar_memoria(chave, valor)
