@@ -61,13 +61,29 @@ Comando:
         "messages": [{"role": "user", "content": prompt}]
     }
 
-    r = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers=headers,
-        json=body
-    )
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers=headers,
+            json=body,
+            timeout=40
+        )
 
-    return r.json()["choices"][0]["message"]["content"]
+        data = r.json()
+
+        if "choices" not in data:
+            return json.dumps({
+                "acao": "responder",
+                "alvo": f"Erro da IA: {data}"
+            })
+
+        return data["choices"][0]["message"]["content"]
+
+    except Exception as e:
+        return json.dumps({
+            "acao": "responder",
+            "alvo": f"Erro interno: {str(e)}"
+        })
 
 
 @app.post("/jarvis")
@@ -82,8 +98,10 @@ async def jarvis(data: dict):
     except:
         resposta_json = {"acao": "responder", "alvo": resposta}
 
-    if resposta_json["acao"] == "salvar":
-        chave, valor = resposta_json["alvo"].split(":")
-        salvar_memoria(chave, valor)
+    if resposta_json.get("acao") == "salvar":
+        # Verificação simples para evitar erro caso não venha o caractere ':'
+        if ":" in resposta_json.get("alvo", ""):
+            chave, valor = resposta_json["alvo"].split(":", 1)
+            salvar_memoria(chave, valor)
 
     return resposta_json
