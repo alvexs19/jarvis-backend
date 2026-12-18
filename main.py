@@ -1,106 +1,77 @@
-from fastapi import FastAPI
-import requests
-import sqlite3
-import os
-import json
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
-app = FastAPI()
+from fastapi import FastAPI, HTTPException, Response, status
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-
-conn = sqlite3.connect("memoria.db", check_same_thread=False)
-cursor = conn.cursor()
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS memoria (
-    id INTEGER PRIMARY KEY,
-    chave TEXT,
-    valor TEXT
+from jarvis.assistant import AssistantProviderError, AssistantService
+from jarvis.config import Settings
+from jarvis.memory import MemoryStore
+from jarvis.schemas import (
+    CommandRequest,
+    CommandResponse,
+    MemoryRequest,
+    MemoryResponse,
 )
-""")
-conn.commit()
 
 
-def salvar_memoria(chave, valor):
-    cursor.execute("INSERT INTO memoria (chave, valor) VALUES (?, ?)", (chave, valor))
-    conn.commit()
+def create_app(settings: Settings | None = None) -> FastAPI:
+    application_settings = settings or Settings.from_env()
+    memory_store = MemoryStore(application_settings.database_path)
+    assistant = AssistantService(application_settings, memory_store)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+        memory_store.initialize()
+        yield
+
+    app = FastAPI(
+        title="Jarvis Backend",
+        description="API extensível para comandos e memória do assistente Jarvis.",
+        version="0.2.0",
+        lifespan=lifespan,
+    )
+    app.state.memory_store = memory_store
+    app.state.assistant = assistant
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        mode = "groq" if application_settings.groq_api_key else "local"
+        return {"status": "ok", "ai": mode}
+
+    @app.post("/jarvis", response_model=CommandResponse)
+    @app.post("/api/v1/jarvis", response_model=CommandResponse)
+    def handle_command(request: CommandRequest) -> CommandResponse:
+        try:
+            return assistant.process(request.command)
+        except AssistantProviderError as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(error),
+            ) from error
+
+    @app.get("/api/v1/memories", response_model=list[MemoryResponse])
+    def list_memories() -> list[MemoryResponse]:
+        return [MemoryResponse(**memory) for memory in memory_store.list_all()]
+
+    @app.post(
+        "/api/v1/memories",
+        response_model=MemoryResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def save_memory(request: MemoryRequest) -> MemoryResponse:
+        memory_store.save(request.key, request.value)
+        return MemoryResponse(key=request.key, value=request.value)
+
+    @app.delete("/api/v1/memories/{key}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_memory(key: str) -> Response:
+        if not memory_store.delete(key):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Memória não encontrada.",
+            )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    return app
 
 
-def buscar_memorias():
-    cursor.execute("SELECT chave, valor FROM memoria")
-    return cursor.fetchall()
-
-
-def perguntar_ia(comando, memorias):
-    contexto = "\n".join([f"{k}: {v}" for k, v in memorias])
-
-    prompt = f"""
-Responda SOMENTE em JSON no formato:
-{{"acao":"...","alvo":"..."}}
-
-Memórias:
-{contexto}
-
-Exemplos:
-- abra o navegador → {{"acao":"abrir","alvo":"firefox"}}
-- abra vscode → {{"acao":"abrir","alvo":"code"}}
-- abra youtube → {{"acao":"abrir","alvo":"youtube"}}
-- salve que meu projeto fica em /home/alex → {{"acao":"salvar","alvo":"projeto:/home/alex"}}
-
-Comando:
-{comando}
-"""
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
-
-    body = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [{"role": "user", "content": prompt}]
-    }
-
-    try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers=headers,
-            json=body,
-            timeout=40
-        )
-
-        data = r.json()
-
-        if "choices" not in data:
-            return json.dumps({
-                "acao": "responder",
-                "alvo": f"Erro da IA: {data}"
-            })
-
-        return data["choices"][0]["message"]["content"]
-
-    except Exception as e:
-        return json.dumps({
-            "acao": "responder",
-            "alvo": f"Erro interno: {str(e)}"
-        })
-
-
-@app.post("/jarvis")
-async def jarvis(data: dict):
-    comando = data.get("command")
-
-    memorias = buscar_memorias()
-    resposta = perguntar_ia(comando, memorias)
-
-    try:
-        resposta_json = json.loads(resposta)
-    except:
-        resposta_json = {"acao": "responder", "alvo": resposta}
-
-    if resposta_json.get("acao") == "salvar":
-        if ":" in resposta_json.get("alvo", ""):
-            chave, valor = resposta_json["alvo"].split(":", 1)
-            salvar_memoria(chave, valor)
-
-    return resposta_json
+app = create_app()
